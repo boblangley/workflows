@@ -1,0 +1,10 @@
+# Renovate dependency-update review settings for the boblangley workspace.
+# See /workflows/main/skills/dependency-updates/references/setup.md.
+operator: boblangley
+repos:
+  boblangley/community.nservicebus.transport.nats: /workspace/career/community.nservicebus.transport.nats
+  boblangley/ithildin: /workspace/career/ithildin
+  boblangley/3d-project-planner: /workspace/family/3d-project-planner
+  boblangley/mnemonic: /workspace/productivity/mnemonic
+  boblangley/thunderbird-sieve: /workspace/productivity/thunderbird-sieve
+  flapstack/flapstack.blog: /workspace/social/flapstack.blog
