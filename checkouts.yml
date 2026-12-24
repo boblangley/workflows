@@ -9,3 +9,5 @@
 checkouts:
   # The default branch checkout of each project repository: <project>/<repo>/main
   - /workspace/*/*/main
+  # Dot-prefixed repositories are not matched by the wildcard above
+  - /workspace/social/.github/main
