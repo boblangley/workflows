@@ -2,9 +2,7 @@
 # See /workflows/main/skills/dependency-updates/references/setup.md.
 operator: boblangley
 repos:
+  boblangley/.github: /workspace/social/.github
   boblangley/community.nservicebus.transport.nats: /workspace/career/community.nservicebus.transport.nats
+  boblangley/forwardmail-cli: /workspace/career/forwardmail-cli
   boblangley/ithildin: /workspace/career/ithildin
-  boblangley/3d-project-planner: /workspace/family/3d-project-planner
-  boblangley/mnemonic: /workspace/productivity/mnemonic
-  boblangley/thunderbird-sieve: /workspace/productivity/thunderbird-sieve
-  flapstack/flapstack.blog: /workspace/social/flapstack.blog
