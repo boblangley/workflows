@@ -21,6 +21,8 @@ quiet() { "$@" >/dev/null 2>&1; }
 check() { local name="$1"; shift; if "$@"; then pass "$name"; else fail "$name"; fi; }
 
 g() { git -c user.name=test -c user.email=test@example.com -c init.defaultBranch=main -c advice.detachedHead=false "$@"; }
+# Test wrappers call the Git executable directly to avoid recursing through the workspace shim.
+realgit="$(git --exec-path)/git"
 
 # origin REPO: a bare repository at gh/<owner>/<name>.git with branches main and workspace/a
 origin() {
@@ -106,6 +108,12 @@ check "route: matches the repository case-insensitively" route Acme/Workflows re
 check "route: fast-forwards main" [ "$(head_of "$tmp/w/main")" = "$(tip_of acme/workflows main)" ]
 check "route: leaves another repository's checkout on the same branch" [ "$(head_of "$tmp/p/tools/main")" = "$tools_before" ]
 
+g -C "$tmp/w/main" fetch -q origin workspace/b
+fetch_before=$(g -C "$tmp/w/main" rev-parse FETCH_HEAD)
+check "route: succeeds again on the same tip" route acme/workflows refs/heads/main
+check "route: keeps ORIG_HEAD on an already-current checkout" [ "$(g -C "$tmp/w/main" rev-parse ORIG_HEAD)" = "$main_before" ]
+check "route: keeps an earlier FETCH_HEAD" [ "$(g -C "$tmp/w/main" rev-parse FETCH_HEAD)" = "$fetch_before" ]
+
 advance acme/tools main
 echo change >"$tmp/p/dirty/main/tracked"
 g -C "$tmp/p/dirty/main" add tracked
@@ -160,6 +168,50 @@ if alone route acme/ign refs/heads/main; then fail "route: exits 1 rather than o
 check "route: leaves HEAD when the update would overwrite an ignored file" [ "$(head_of "$tmp/q/ign")" = "$ign_before" ]
 check "route: keeps the ignored file's contents" [ "$(cat "$tmp/q/ign/ignored.txt")" = local ]
 
+# A real divergence on an opted-in checkout requires a backup from its own
+# remote. Use the ignored-file fixture again so the rewrite exercises that guard.
+rm "$tmp/q/ign/ignored.txt"
+g -C "$tmp/q/ign" commit -q --allow-empty -m "old fork tip"
+fork_before=$(head_of "$tmp/q/ign")
+fork_after=$(tip_of acme/ign main)
+tag=refs/tags/fork-sync/backup-20261224T062400Z
+saved="refs/workspace-checkouts/fork-sync/$fork_before"
+g -C "$tmp/q/ign" update-ref "$tag" "$fork_before"
+printf 'fork_sync_checkouts:\n  - "%s"\n' "$tmp/q/ign" >>"$tmp/alone.yml"
+if alone route acme/ign refs/heads/main; then fail "route: rejects a locally tagged divergence"; else pass "route: rejects a locally tagged divergence"; fi
+check "route: keeps the divergent HEAD when only the local tag exists" [ "$(head_of "$tmp/q/ign")" = "$fork_before" ]
+g -C "$tmp/gh/acme/ign.git" fetch -q --no-tags "$tmp/q/ign" HEAD:"$tag"
+register "$tmp/q/ign"
+if alone route acme/ign refs/heads/main; then fail "route: requires opt-in even with a remote backup"; else pass "route: requires opt-in even with a remote backup"; fi
+printf 'fork_sync_checkouts:\n  - "%s"\n' "$tmp/q/ign" >>"$tmp/alone.yml"
+echo local >"$tmp/q/ign/ignored.txt"
+if alone route acme/ign refs/heads/main; then fail "route: refuses an ignored-file collision on a fork rewrite"; else pass "route: refuses an ignored-file collision on a fork rewrite"; fi
+check "route: keeps the ignored file and old HEAD on a blocked rewrite" [ "$(cat "$tmp/q/ign/ignored.txt") $(head_of "$tmp/q/ign")" = "local $fork_before" ]
+if quiet g -C "$tmp/q/ign" show-ref --verify "$saved"; then fail "route: aborts the recovery ref on a blocked rewrite"; else pass "route: aborts the recovery ref on a blocked rewrite"; fi
+rm "$tmp/q/ign/ignored.txt"
+
+# A writer moves main after switch detaches the checkout but before the ref transaction.
+mkdir "$tmp/forkwrap"
+cat >"$tmp/forkwrap/git" <<EOF
+#!/bin/sh
+"$realgit" "\$@" || exit \$?
+if [ "\$2" = "$tmp/q/ign" ] && [ "\$3" = switch ] && [ "\$6" = --detach ]; then
+    "$realgit" -C "$tmp/q/ign" update-ref refs/heads/main "$ign_before" "$fork_before"
+fi
+EOF
+chmod +x "$tmp/forkwrap/git"
+if PATH="$tmp/forkwrap:$PATH" alone route acme/ign refs/heads/main; then fail "route: refuses to replace a concurrently updated fork branch"; else pass "route: refuses to replace a concurrently updated fork branch"; fi
+check "route: reports the ref transaction conflict" grep -q 'cannot lock ref .* but expected' "$tmp/route.err"
+check "route: reattaches to the concurrent main tip" [ "$(g -C "$tmp/q/ign" symbolic-ref HEAD) $(head_of "$tmp/q/ign")" = "refs/heads/main $ign_before" ]
+
+g -C "$tmp/q/ign" reset -q --hard "$fork_before"
+g -C "$tmp/q/ign" update-ref ORIG_HEAD "$ign_before"
+check "route: follows the backed-up fork rewrite on an opted-in checkout" alone route acme/ign refs/heads/main
+check "route: installs the rewritten tip and its tracked files" [ "$(cat "$tmp/q/ign/ignored.txt") $(head_of "$tmp/q/ign")" = "remote $fork_after" ]
+check "route: preserves the previous checkout tip in a local ref" [ "$(g -C "$tmp/q/ign" rev-parse "$saved")" = "$fork_before" ]
+check "route: keeps an earlier ORIG_HEAD after following a fork rewrite" [ "$(g -C "$tmp/q/ign" rev-parse ORIG_HEAD)" = "$ign_before" ]
+check "route: leaves a clean checkout after following a fork rewrite" [ -z "$(g -C "$tmp/q/ign" status --porcelain)" ]
+
 # A branch switch while fetching must not fast-forward the branch switched to
 origin acme/race
 clone acme/race "$tmp/q/race" main
@@ -170,9 +222,6 @@ advance acme/race workspace/a
 race_main="$(g -C "$tmp/q/race" rev-parse main)"
 race_topic="$(g -C "$tmp/q/race" rev-parse topic)"
 mkdir -p "$tmp/gitwrap"
-# The git binary itself, not a git on PATH: a shim there may run the first git on
-# PATH, which would be this wrapper again
-realgit="$(git --exec-path)/git"
 cat >"$tmp/gitwrap/git" <<EOF
 #!/bin/sh
 "$realgit" "\$@"

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Fast-forwards the workspace's registered Git checkouts when their branch is pushed.
+# Updates the workspace's registered Git checkouts when their branch is pushed.
 #
 # Usage:
 #   workspace-checkouts list               print each checkout: path, repository, tracked ref, remote
-#   workspace-checkouts route              fast-forward the checkouts that track REPO's REF
+#   workspace-checkouts route              update the checkouts that track REPO's REF
 #   workspace-checkouts trowel [--dry-run] write the Trowel snippet subscribing to their pushes
 #
 # A checkout is registered by its path, or a glob of paths, in the registry; the
@@ -13,12 +13,15 @@
 #
 #   checkouts:
 #     - /workspace/workspaces/*/main
+#   fork_sync_checkouts:
+#     - /workspace/workspaces/my-fork/main
 #
 # route reads the push from REPO (owner/name), REF (refs/heads/<branch>) and SHA (the
-# head commit), as the Trowel snippet's transform sets them. It fast-forwards only: a
-# checkout with uncommitted or untracked changes, that has diverged, or whose update
-# would overwrite an ignored file is left alone and reported, and route exits 1 after
-# trying the others. A registered folder must be a checkout's root, not a folder in it.
+# head commit), as the Trowel snippet's transform sets them. A clean checkout can
+# follow a divergent main only if its exact path opts in and origin advertises
+# a fork-sync backup tag for its current commit. Other divergences and updates
+# that would overwrite local files fail after trying the remaining checkouts.
+# A registered folder must be a checkout's root, not a folder in it.
 #
 # trowel writes push subscriptions to the conf.d directory beside Trowel's
 # configuration, after validating the result. Dots in owner and repository names
@@ -52,30 +55,29 @@ repo_of() {
     echo "${rest##*/}/$name" | tr '[:upper:]' '[:lower:]'
 }
 
-# The registered paths, globs expanded, one per line, each once. Fails when the
-# registry cannot be read, so a broken registry never reads as an empty one.
-paths() {
-    local patterns=() p entries match doc list
-    read -r -a patterns <<<"$BUILTIN"
-    if [ -f "$REGISTRY" ]; then
-        # A list of strings, or nothing: any other shape is an error, not an empty registry
-        # Not yq's //, which also replaces false: only an absent or null list is empty
-        doc=$(yq 'type' "$REGISTRY" 2>/dev/null || true)
-        list=$(yq '.checkouts | type' "$REGISTRY" 2>/dev/null || true)
-        if { [ "$doc" != '!!map' ] && [ "$doc" != '!!null' ]; } ||
-            { [ "$list" != '!!seq' ] && [ "$list" != '!!null' ]; } ||
-            [ "$(yq '[(.checkouts // [])[] | select(type != "!!str")] | length' "$REGISTRY" 2>/dev/null)" != 0 ]; then
-            log "the registry $REGISTRY is not valid: it needs 'checkouts:' as a list of paths or globs"
-            return 1
-        fi
-        if ! entries=$(yq -r '.checkouts // [] | .[]' "$REGISTRY"); then
-            log "cannot read the registry $REGISTRY"
-            return 1
-        fi
-        while IFS= read -r p; do
-            [ -n "$p" ] && patterns+=("$p")
-        done <<<"$entries"
+registry_list() {
+    local field="$1" doc list
+    [ -f "$REGISTRY" ] || return 0
+    # A list of strings or null. Test the type before yq's // can replace false.
+    doc=$(yq 'type' "$REGISTRY" 2>/dev/null || true)
+    list=$(yq ".$field | type" "$REGISTRY" 2>/dev/null || true)
+    if { [ "$doc" != '!!map' ] && [ "$doc" != '!!null' ]; } ||
+        { [ "$list" != '!!seq' ] && [ "$list" != '!!null' ]; } ||
+        [ "$(yq "[(.$field // [])[] | select(type != \"!!str\")] | length" "$REGISTRY" 2>/dev/null)" != 0 ]; then
+        log "the registry $REGISTRY is not valid: it needs '$field:' as a list of paths"
+        return 1
     fi
+    yq -r ".$field // [] | .[]" "$REGISTRY" || { log "cannot read the registry $REGISTRY"; return 1; }
+}
+
+# The registered paths, globs expanded, one per line, each once.
+paths() {
+    local patterns=() p entries match
+    read -r -a patterns <<<"$BUILTIN"
+    entries=$(registry_list checkouts) || return 1
+    while IFS= read -r p; do
+        [ -n "$p" ] && patterns+=("$p")
+    done <<<"$entries"
     for p in "${patterns[@]}"; do
         # compgen -G expands one glob without splitting it on whitespace
         while IFS= read -r match; do
@@ -115,8 +117,49 @@ cmd_list() {
     done <<<"$all"
 }
 
+checkout_is_clean() {
+    local status
+    # An explicit untracked mode overrides status.showUntrackedFiles.
+    status=$(GIT_OPTIONAL_LOCKS=0 git -C "$1" status --porcelain --untracked-files=normal) && [ -z "$status" ]
+}
+
+follow_fork_sync() (
+    local path="$1" remote="$2" tracking="$3" before="$4" target="$5" refs
+    # fork-sync publishes a lightweight tag for the old main before it rewrites
+    # main. Ask the tracking remote itself: a local tag may be stale or unrelated.
+    refs=$(git -C "$path" ls-remote --refs "$remote" refs/heads/main 'refs/tags/fork-sync/backup-*') || return 1
+    printf '%s\n' "$refs" | awk -v old="$before" -v new="$target" '
+        $1 == old && $2 ~ /^refs\/tags\/fork-sync\/backup-[0-9]{8}T[0-9]{6}Z$/ { backup = 1 }
+        $1 == new && $2 == "refs/heads/main" { tip = 1 }
+        END { exit !(backup && tip) }
+    ' || return 1
+
+    # Recheck the checkout after the remote query. Detach to let Git protect
+    # local files while leaving main untouched until the ref transaction.
+    if [ "$(git -C "$path" symbolic-ref --quiet HEAD)" != refs/heads/main ] ||
+        [ "$(git -C "$path" rev-parse --verify HEAD)" != "$before" ] ||
+        [ "$(git -C "$path" rev-parse --symbolic-full-name '@{upstream}')" != "$tracking" ] ||
+        ! checkout_is_clean "$path"; then
+        return 1
+    fi
+    if git -C "$path" switch --quiet --no-overwrite-ignore --detach "$target" &&
+        printf 'verify %s %s\nupdate refs/heads/main %s %s\nupdate refs/workspace-checkouts/fork-sync/%s %s\noption no-deref\nsymref-update HEAD refs/heads/main oid %s\n' \
+            "$tracking" "$target" "$target" "$before" "$before" "$before" "$target" |
+        git -C "$path" update-ref --stdin -m 'workspace-checkouts: follow fork-sync'; then
+        return 0
+    fi
+    # A concurrent change may reject the transaction. Reattach to the branch
+    # only if this checkout is still at the detached commit we installed.
+    if ! git -C "$path" symbolic-ref --quiet HEAD >/dev/null &&
+        [ "$(git -C "$path" rev-parse --verify HEAD)" = "$target" ]; then
+        git -C "$path" switch --quiet --no-overwrite-ignore main ||
+            log "$path could not reattach to main after the ref update failed"
+    fi
+    return 1
+)
+
 cmd_route() {
-    local repo ref sha failed=0 matched=0 all path r rf remote before head tracking
+    local repo ref sha failed=0 matched=0 all forks path r rf remote before head tracking target
     repo=$(echo "${REPO:?REPO is required}" | tr '[:upper:]' '[:lower:]')
     ref="${REF:?REF is required}"
     sha="${SHA:-}"
@@ -125,17 +168,16 @@ cmd_route() {
         return 0
     fi
     all=$(cmd_list) || return 1
+    forks=$(registry_list fork_sync_checkouts) || return 1
     while IFS=$'\t' read -r path r rf remote; do
         [ -n "$path" ] && [ "$r" = "$repo" ] && [ "$rf" = "$ref" ] || continue
         matched=$((matched + 1))
-        # Untracked files count too: they may be someone's work in progress. Explicit,
-        # so a checkout's status.showUntrackedFiles=no cannot hide them
-        if [ -n "$(git -C "$path" status --porcelain --untracked-files=normal)" ]; then
+        if ! checkout_is_clean "$path"; then
             log "$path has uncommitted or untracked changes; not updating"
             failed=1
             continue
         fi
-        before=$(git -C "$path" rev-parse --short HEAD)
+        before=$(git -C "$path" rev-parse --verify HEAD)
         head=$(git -C "$path" symbolic-ref --quiet HEAD || true)
         tracking=$(git -C "$path" rev-parse --symbolic-full-name '@{upstream}' 2>/dev/null || true)
         # The list was read before earlier checkouts were fetched: the branch matched
@@ -145,7 +187,7 @@ cmd_route() {
             failed=1
             continue
         fi
-        if ! git -C "$path" fetch --quiet "$remote"; then
+        if ! git -C "$path" fetch --quiet --no-write-fetch-head "$remote"; then
             log "$path cannot fetch $remote; not updating"
             failed=1
             continue
@@ -159,16 +201,36 @@ cmd_route() {
             failed=1
             continue
         fi
-        # Not git pull: a merge overwrites ignored files that the incoming commits
-        # start to track, even on a fast-forward, unless told not to. And with
-        # merge.autostash set it stashes a local change made since the check above,
-        # moves the branch and leaves the change in conflict
-        if ! git -C "$path" merge --ff-only --no-overwrite-ignore --no-autostash --quiet "$tracking"; then
+        if [ "$(git -C "$path" rev-parse --verify HEAD)" != "$before" ]; then
+            log "$path changed commits while fetching; not updating"
+            failed=1
+            continue
+        fi
+        if ! target=$(git -C "$path" rev-parse --verify "$tracking"); then
+            log "$path cannot resolve $tracking; not updating"
+            failed=1
+            continue
+        fi
+        if git -C "$path" merge-base --is-ancestor "$target" "$before"; then
+            echo "$path: already contains ${target:0:7}"
+            continue
+        fi
+        if git -C "$path" merge-base --is-ancestor "$before" "$target"; then
+            # Keep Git's ignored-file and unstaged-change protections on the regular path.
+            if ! git -C "$path" merge --ff-only --no-overwrite-ignore --no-autostash --quiet "$target"; then
+                log "$path cannot fast-forward to $repo ${ref#refs/heads/}; not updating"
+                failed=1
+                continue
+            fi
+        elif [ "$head" = refs/heads/main ] && [ "$rf" = refs/heads/main ] &&
+            grep -Fxq -- "$path" <<<"$forks" && follow_fork_sync "$path" "$remote" "$tracking" "$before" "$target"; then
+            echo "$path: followed fork-sync; previous tip saved at refs/workspace-checkouts/fork-sync/$before"
+        else
             log "$path cannot fast-forward to $repo ${ref#refs/heads/}; not updating"
             failed=1
             continue
         fi
-        echo "$path: $before -> $(git -C "$path" log -1 --format='%h %s')"
+        echo "$path: ${before:0:7} -> $(git -C "$path" log -1 --format='%h %s')"
     done <<<"$all"
     [ "$matched" -gt 0 ] || echo "no checkout tracks $repo ${ref#refs/heads/}"
     return "$failed"
