@@ -18,7 +18,7 @@
 #
 # route reads the push from REPO (owner/name), REF (refs/heads/<branch>) and SHA (the
 # head commit), as the Trowel snippet's transform sets them. A clean checkout can
-# follow a divergent main only if its exact path opts in and origin advertises
+# follow a divergent main only if its exact path opts in and its tracking remote advertises
 # a fork-sync backup tag for its current commit. Other divergences and updates
 # that would overwrite local files fail after trying the remaining checkouts.
 # A registered folder must be a checkout's root, not a folder in it.
@@ -86,10 +86,13 @@ paths() {
     done | awk '!seen[$0]++'
 }
 
-# path<TAB>owner/name<TAB>refs/heads/<branch> for each registered checkout on a tracking branch
+# path<TAB>owner/name<TAB>refs/heads/<branch> for each registered checkout with a tracking branch
 cmd_list() {
-    local all path top head remote ref url
+    local all path top head remote ref url forks="${1-}"
     all=$(paths) || return 1
+    if [ "$#" -eq 0 ]; then
+        forks=$(registry_list fork_sync_checkouts) || return 1
+    fi
     while IFS= read -r path; do
         [ -n "$path" ] || continue
         top=$(git -C "$path" rev-parse --show-toplevel 2>/dev/null || true)
@@ -104,8 +107,14 @@ cmd_list() {
         fi
         head=$(git -C "$path" symbolic-ref --quiet HEAD || true)
         if [ -z "$head" ]; then
-            log "$path is on a detached head; ignored"
-            continue
+            if ! grep -Fxq -- "$path" <<<"$forks"; then
+                log "$path is on a detached head; ignored"
+                continue
+            fi
+            # An interrupted fork update may leave HEAD detached. Keep the main
+            # subscription so route can report the problem on subsequent pushes.
+            log "$path is on a detached head; reattach it to main before updating"
+            head=refs/heads/main
         fi
         read -r remote ref < <(git -C "$path" for-each-ref --format='%(upstream:remotename) %(upstream:remoteref)' "$head") || true
         if [ -z "${remote:-}" ] || [ -z "${ref:-}" ]; then
@@ -167,8 +176,8 @@ cmd_route() {
         echo "push deleted $repo $ref; nothing to pull"
         return 0
     fi
-    all=$(cmd_list) || return 1
     forks=$(registry_list fork_sync_checkouts) || return 1
+    all=$(cmd_list "$forks") || return 1
     while IFS=$'\t' read -r path r rf remote; do
         [ -n "$path" ] && [ "$r" = "$repo" ] && [ "$rf" = "$ref" ] || continue
         matched=$((matched + 1))
