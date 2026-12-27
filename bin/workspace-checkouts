@@ -152,6 +152,7 @@ follow_fork_sync() (
         return 1
     fi
     if git -C "$path" switch --quiet --no-overwrite-ignore --detach "$target" &&
+        [ "$(git -C "$path" rev-parse --symbolic-full-name '@{-1}' 2>/dev/null)" = refs/heads/main ] &&
         printf 'verify %s %s\nupdate refs/heads/main %s %s\nupdate refs/workspace-checkouts/fork-sync/%s %s\noption no-deref\nsymref-update HEAD refs/heads/main oid %s\n' \
             "$tracking" "$target" "$target" "$before" "$before" "$before" "$target" |
         git -C "$path" update-ref --stdin -m 'workspace-checkouts: follow fork-sync'; then
@@ -161,8 +162,8 @@ follow_fork_sync() (
     # only if this checkout is still at the detached commit we installed.
     if ! git -C "$path" symbolic-ref --quiet HEAD >/dev/null &&
         [ "$(git -C "$path" rev-parse --verify HEAD)" = "$target" ]; then
-        git -C "$path" switch --quiet --no-overwrite-ignore main ||
-            log "$path could not reattach to main after the ref update failed"
+        git -C "$path" switch --quiet --no-overwrite-ignore - ||
+            log "$path could not reattach to its previous branch after the ref update failed"
     fi
     return 1
 )

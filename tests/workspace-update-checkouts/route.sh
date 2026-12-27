@@ -158,6 +158,12 @@ expect_refusal() {
     grep -q 'cannot fast-forward' "$tmp/route.err"
 }
 
+clone acme/other "$tmp/q/other-behind" main
+g -C "$tmp/q/other-behind" reset -q --hard "$(g -C "$tmp/p/other/main" rev-parse HEAD^)"
+register "$tmp/p/other/main" "$tmp/q/other-behind"
+check "route: reports a divergence even with another checkout to update" expect_refusal acme/other refs/heads/main
+check "route: still fast-forwards a later checkout after a refused divergence" [ "$(head_of "$tmp/q/other-behind")" = "$(tip_of acme/other main)" ]
+
 # An ignored file that the incoming commits start to track must not be overwritten
 origin acme/ign
 echo ignored.txt >"$tmp/seed/acme/ign/.gitignore"
@@ -190,6 +196,9 @@ g -C "$tmp/q/ign" update-ref "$tag" "$fork_before"
 printf 'fork_sync_checkouts:\n  - "%s"\n' "$tmp/q/ign" >>"$tmp/alone.yml"
 if alone route acme/ign refs/heads/main; then fail "route: rejects a locally tagged divergence"; else pass "route: rejects a locally tagged divergence"; fi
 check "route: keeps the divergent HEAD when only the local tag exists" [ "$(head_of "$tmp/q/ign")" = "$fork_before" ]
+g -C "$fork_remote" fetch -q --no-tags "$tmp/q/ign" HEAD:refs/tags/v1
+check "route: requires a fork-sync backup tag rather than a release tag" expect_refusal acme/ign refs/heads/main
+g -C "$fork_remote" update-ref -d refs/tags/v1 "$fork_before"
 g -C "$fork_remote" update-ref "$wrong_tag" "$ign_before"
 check "route: requires a remote backup of the exact old fork tip" expect_refusal acme/ign refs/heads/main
 g -C "$fork_remote" fetch -q --no-tags "$tmp/q/ign" HEAD:"$tag"
@@ -234,10 +243,16 @@ cat >"$tmp/forkwrap/git" <<EOF
 if [ "\$2" = "$tmp/q/ign" ] && [ "\$3" = ls-remote ] && [ "\$FORK_RACE" = remote-main ]; then
     "$realgit" -C "$fork_remote" update-ref refs/heads/main "$ign_before" "$fork_after" || exit \$?
 fi
+if [ "\$2:\$3:\$6:\$FORK_RACE" = "$tmp/q/ign:switch:--detach:branch-before-detach" ]; then
+    "$realgit" -C "$tmp/q/ign" switch -q topic || exit \$?
+fi
 "$realgit" "\$@" || exit \$?
 if [ "\$2" = "$tmp/q/ign" ]; then
     case "\$3:\$6:\$FORK_RACE" in
         ls-remote:*:checkout-branch) "$realgit" -C "$tmp/q/ign" switch -q topic ;;
+        ls-remote:*:untracked-file) echo draft >"$tmp/q/ign/draft.txt" ;;
+        ls-remote:*:upstream) "$realgit" -C "$tmp/q/ign" branch -q --set-upstream-to=origin/workspace/a main ;;
+        switch:--detach:new-branch) "$realgit" -C "$tmp/q/ign" switch -q -c newwork ;;
         switch:--detach:tracking-ref) "$realgit" -C "$tmp/q/ign" update-ref refs/remotes/origin/main "$ign_before" "$fork_after" ;;
         switch:--detach:local-main) "$realgit" -C "$tmp/q/ign" update-ref refs/heads/main "$ign_before" "$fork_before" ;;
     esac
@@ -248,6 +263,18 @@ PATH="$tmp/forkwrap:$PATH" FORK_RACE=remote-main check "route: requires the remo
 g -C "$fork_remote" update-ref refs/heads/main "$fork_after" "$ign_before"
 PATH="$tmp/forkwrap:$PATH" FORK_RACE=checkout-branch check "route: detects a branch change during the remote query" expect_refusal acme/ign refs/heads/main
 check "route: leaves the branch selected during the remote query" [ "$(g -C "$tmp/q/ign" symbolic-ref HEAD) $(head_of "$tmp/q/ign")" = "refs/heads/topic $fork_before" ]
+g -C "$tmp/q/ign" switch -q main
+PATH="$tmp/forkwrap:$PATH" FORK_RACE=untracked-file check "route: refuses a local file created during the remote query" expect_refusal acme/ign refs/heads/main
+check "route: keeps the file created during the remote query" [ "$(cat "$tmp/q/ign/draft.txt")" = draft ]
+rm "$tmp/q/ign/draft.txt"
+PATH="$tmp/forkwrap:$PATH" FORK_RACE=upstream check "route: refuses an upstream change during the remote query" expect_refusal acme/ign refs/heads/main
+check "route: keeps the upstream chosen during the remote query" [ "$(g -C "$tmp/q/ign" rev-parse --symbolic-full-name '@{upstream}')" = refs/remotes/origin/workspace/a ]
+g -C "$tmp/q/ign" branch -q --set-upstream-to=origin/main main
+PATH="$tmp/forkwrap:$PATH" FORK_RACE=branch-before-detach check "route: refuses a branch switch just before detach" expect_refusal acme/ign refs/heads/main
+check "route: restores the branch chosen before detach" [ "$(g -C "$tmp/q/ign" symbolic-ref HEAD) $(head_of "$tmp/q/ign")" = "refs/heads/topic $fork_before" ]
+g -C "$tmp/q/ign" switch -q main
+PATH="$tmp/forkwrap:$PATH" FORK_RACE=new-branch check "route: refuses a branch created just after detach" expect_refusal acme/ign refs/heads/main
+check "route: leaves the branch created after detach checked out" [ "$(g -C "$tmp/q/ign" symbolic-ref HEAD) $(head_of "$tmp/q/ign")" = "refs/heads/newwork $fork_after" ]
 g -C "$tmp/q/ign" switch -q main
 PATH="$tmp/forkwrap:$PATH" FORK_RACE=tracking-ref check "route: refuses the rewrite when the tracking ref moves" expect_refusal acme/ign refs/heads/main
 check "route: preserves the changed tracking ref" [ "$(g -C "$tmp/q/ign" rev-parse refs/remotes/origin/main)" = "$ign_before" ]
@@ -384,6 +411,11 @@ for bad in "checkouts: $tmp/w/main" "checkouts: {a: $tmp/w/main}" "checkouts: [1
     if "$bin" trowel >/dev/null 2>&1; then fail "trowel: exits 1 for '$bad'"; else pass "trowel: exits 1 for '$bad'"; fi
     check "trowel: keeps the live snippet for '$bad'" [ "$(cat "$snippet")" = "$before" ]
 done
+
+printf 'checkouts: [%s]\nfork_sync_checkouts: invalid\n' "$tmp/w/main" >"$tmp/checkouts.yml"
+if "$bin" trowel >/dev/null 2>&1; then fail "trowel: exits 1 for an invalid fork opt-in"; else pass "trowel: exits 1 for an invalid fork opt-in"; fi
+check "trowel: keeps the live snippet for an invalid fork opt-in" [ "$(cat "$snippet")" = "$before" ]
+if route acme/workflows refs/heads/main; then fail "route: exits 1 for an invalid fork opt-in"; else pass "route: exits 1 for an invalid fork opt-in"; fi
 
 # Repositories whose names read the same once made safe still get distinct relays
 origin acme/foo-bar
